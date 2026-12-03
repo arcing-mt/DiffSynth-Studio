@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import runpy
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -162,6 +163,46 @@ class H3TrainingTests(unittest.TestCase):
                     self.assertTrue(torch.isfinite(loss))
                     self.assertTrue(torch.isfinite(pipe.dit.blocks[0].attn.qkv_proj.weight.grad).all())
                     self.assertTrue(dataset[0][0]["synthetic_inputs"])  # Forward must not mutate the cache.
+
+    def test_entry_shuts_down_after_success_on_every_rank_with_or_without_saving(self):
+        from diffsynth.pipelines.minimax_h3_audio_video import MiniMaxH3Pipeline
+
+        script = Path(__file__).resolve().parents[1] / "examples/minimax_h3/model_training/train.py"
+        for rank, disable_save, fail in ((0, False, False), (1, False, False),
+                                         (0, True, False), (1, True, False), (0, True, True)):
+            with self.subTest(rank=rank, disable_save=disable_save, fail=fail):
+                events = []
+                accelerator = Mock(is_fsdp2=False, device=torch.device("cpu"),
+                                   num_processes=2, is_main_process=rank == 0)
+                accelerator.wait_for_everyone.side_effect = lambda: events.append("barrier")
+                accelerator.end_training.side_effect = lambda: events.append("end_training")
+
+                def launch(acc, dataset, model, logger, args):
+                    self.assertIs(acc, accelerator)
+                    self.assertEqual(logger.disable_model_save, disable_save)
+                    accelerator.wait_for_everyone.assert_not_called()
+                    accelerator.end_training.assert_not_called()
+                    if fail:
+                        raise RuntimeError("task failed")
+                    events.append("task_and_saving_finished")
+
+                pipe = MiniMaxH3Pipeline(device="cpu", torch_dtype=torch.bfloat16)
+                pipe.dit = make_model().bfloat16()
+                argv = [str(script), "--synthetic_inputs", "--task", "sft:train",
+                        "--trainable_models", "dit", "--height", "32", "--width", "32", "--num_frames", "5"]
+                if disable_save:
+                    argv.append("--disable_model_save")
+                with patch.object(sys, "argv", argv), \
+                        patch.dict(os.environ, {"MINIMAX_H3_FP32_MODULES": "0"}), \
+                        patch("accelerate.Accelerator", return_value=accelerator), \
+                        patch.object(MiniMaxH3Pipeline, "from_pretrained", return_value=pipe), \
+                        patch("diffsynth.diffusion.launch_training_task", side_effect=launch):
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, "task failed"):
+                            runpy.run_path(str(script), run_name="__main__")
+                    else:
+                        runpy.run_path(str(script), run_name="__main__")
+                self.assertEqual(events, [] if fail else ["task_and_saving_finished", "barrier", "end_training"])
 
 
 if __name__ == "__main__":

@@ -353,3 +353,11 @@ if __name__ == "__main__":
         "sft:train": launch_training_task,
     }
     launcher_map[args.task](accelerator, dataset, model, model_logger, args=args)
+    # Temporary compatibility workaround for the current MUSA environment
+    # (torch_musa 2.7.1 / libmusart 4.3.8): live MCCL watchdogs can race with
+    # runtime teardown, causing invalid device ordinal / initialization error.
+    # The pre-save barrier does not wait for rank 0's file write to finish.
+    # After normal task completion, wait for saving, then shut down process groups
+    # before interpreter exit. A barrier alone does not stop the watchdogs.
+    accelerator.wait_for_everyone()
+    accelerator.end_training()
