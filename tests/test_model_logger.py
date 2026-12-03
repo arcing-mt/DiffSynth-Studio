@@ -10,7 +10,7 @@ from diffsynth.diffusion.logger import ModelLogger
 
 
 class ModelLoggerTests(unittest.TestCase):
-    def test_disabled_skips_all_save_paths_and_collectives_on_every_rank(self):
+    def test_disabled_preserves_save_barrier_without_gathering_on_every_rank(self):
         with tempfile.TemporaryDirectory() as directory:
             for main_process in (True, False):
                 for save_steps in (None, 1, 2, 0, -1):
@@ -22,11 +22,14 @@ class ModelLoggerTests(unittest.TestCase):
                         model = Mock()
                         for _ in range(3):
                             logger.on_step_end(accelerator, model, save_steps)
+                        accelerator.wait_for_everyone.assert_not_called()
                         logger.on_epoch_end(accelerator, model, 0)
+                        accelerator.wait_for_everyone.assert_called_once_with()
                         logger.on_training_end(accelerator, model, save_steps)
+                        accelerator.wait_for_everyone.assert_called_once_with()
                         logger.save_model(accelerator, model, "manual.safetensors")
                         self.assertEqual(logger.num_steps, 3)
-                        accelerator.wait_for_everyone.assert_not_called()
+                        self.assertEqual(accelerator.wait_for_everyone.call_count, 2)
                         accelerator.get_state_dict.assert_not_called()
                         accelerator.unwrap_model.assert_not_called()
                         accelerator.save.assert_not_called()
