@@ -1,5 +1,6 @@
 """Synthetic inputs, precision controls and block compilation for H3 training."""
 
+import hashlib
 import os
 from types import MethodType
 
@@ -152,7 +153,7 @@ class MiniMaxH3SyntheticDataset(torch.utils.data.Dataset):
 
     def __init__(self, height, width, num_frames, repeat, world_size=1, accumulation=1,
                  device="cpu", dtype=torch.bfloat16, use_gradient_checkpointing=False,
-                 use_gradient_checkpointing_offload=False):
+                 use_gradient_checkpointing_offload=False, flow_match_replay_seed=None):
         if height is None or width is None or min(height, width) < 32 or num_frames < 1 or repeat < 1:
             raise ValueError("Synthetic H3 inputs require height/width >= 32, positive num_frames and dataset_repeat.")
         self.grid = ((num_frames - 1) // 4 + 1, height // 32, width // 32)
@@ -164,6 +165,7 @@ class MiniMaxH3SyntheticDataset(torch.utils.data.Dataset):
         self.device, self.dtype = device, dtype
         self.checkpoint = use_gradient_checkpointing
         self.checkpoint_offload = use_gradient_checkpointing_offload
+        self.flow_match_replay_seed = flow_match_replay_seed
         self.samples = {}
 
     def __len__(self):
@@ -173,7 +175,13 @@ class MiniMaxH3SyntheticDataset(torch.utils.data.Dataset):
         sample = (index % self.world_size) * self.accumulation + (index // self.world_size) % self.accumulation
         if sample not in self.samples:
             self.samples[sample] = self.make_sample(sample)
-        return self.samples[sample]
+        if self.flow_match_replay_seed is None:
+            return self.samples[sample]
+        # Accelerate prefetches the next item. Keep occurrence metadata out of the shared cache.
+        shared, positive, negative = self.samples[sample]
+        key = f"{self.flow_match_replay_seed}:{index}".encode("ascii")
+        draw_seed = int.from_bytes(hashlib.blake2b(key, digest_size=8).digest(), "little")
+        return dict(shared, flow_match_draw_seed=draw_seed), positive, negative
 
     def make_sample(self, sample):
         def rand(field, shape, dtype=torch.float32):

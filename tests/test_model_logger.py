@@ -6,10 +6,31 @@ from unittest.mock import Mock
 
 import torch
 
-from diffsynth.diffusion.logger import ModelLogger
+from diffsynth.diffusion.logger import ModelLogger, OptimizerLossCSV
 
 
 class ModelLoggerTests(unittest.TestCase):
+    def test_optimizer_loss_averages_ranks_and_resets_skipped_windows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            logger = OptimizerLossCSV(directory)
+            accelerator = Mock(is_main_process=True)
+            video, audio = torch.tensor(2.), torch.tensor(3.)
+            for _ in range(2):
+                logger.accumulate((video, audio), video + audio)
+            accelerator.reduce.return_value = torch.tensor([14., 18., 32., 4.])
+            logger.finish_window(accelerator, step=1, skipped=False)
+            torch.testing.assert_close(accelerator.reduce.call_args.args[0], torch.tensor([4., 6., 10., 2.]))
+            self.assertEqual(accelerator.reduce.call_args.kwargs["reduction"], "sum")
+            logger.accumulate((video, audio), video + audio)
+            logger.finish_window(accelerator, step=2, skipped=True)
+            accelerator.reduce.assert_called_once()
+            logger.accumulate((audio, audio), audio + audio)
+            accelerator.reduce.side_effect = lambda x, reduction: x
+            logger.finish_window(accelerator, step=2, skipped=False)
+            with open(Path(directory) / "optimizer_loss.csv", newline="") as stream:
+                rows = list(csv.reader(stream))
+            self.assertEqual(rows[1:], [["1", "4", "3.5", "4.5", "8.0"], ["2", "1", "3.0", "3.0", "6.0"]])
+
     def test_disabled_preserves_save_barrier_without_gathering_on_every_rank(self):
         with tempfile.TemporaryDirectory() as directory:
             for main_process in (True, False):

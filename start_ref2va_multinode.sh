@@ -97,6 +97,15 @@ export MINIMAX_H3_MUSA_FUSED_SWIGLU="${MINIMAX_H3_MUSA_FUSED_SWIGLU:-0}"
 
 # 本脚本默认使用 flow-matching loss，并关闭指定模块 FP32；均可通过环境变量覆盖。
 export MINIMAX_H3_ZERO_TARGET_LOSS="${MINIMAX_H3_ZERO_TARGET_LOSS:-0}"
+# 验证模式示例：MINIMAX_H3_FLOW_MATCH_SEED=42，按原始样本 index 重放 timestep 和两路噪声。
+# 每次复跑使用独立 OUTPUT_DIR；optimizer_loss.csv 每行对应一次全局参数更新。
+REPLAY_ARGS=()
+replay_seed="${MINIMAX_H3_FLOW_MATCH_SEED:-off}"
+if [[ "$replay_seed" != off && "${MINIMAX_H3_ZERO_TARGET_LOSS,,}" =~ ^(0|false|no|off)$ ]]; then
+    REPLAY_ARGS+=(--flow_match_replay_seed "$replay_seed")
+fi
+# 仅将 BF16 AdaLN 重复索引的反向归约提升至 FP32，与抽样 seed 和模块精度分别控制。
+export MINIMAX_H3_FP32_INDEX_BACKWARD="${MINIMAX_H3_FP32_INDEX_BACKWARD:-0}"
 export MINIMAX_H3_FP32_MODULES="${MINIMAX_H3_FP32_MODULES:-0}"
 # 分块编译默认关闭；开启时默认沿用 zip 的 RMSNorm/attention 编译绕过。
 export MINIMAX_H3_COMPILE="${MINIMAX_H3_COMPILE:-0}"
@@ -185,7 +194,7 @@ exec "$PYTHON_BIN" -m accelerate.commands.launch \
     --main_process_ip "$MASTER_ADDR" \
     --main_process_port "$MASTER_PORT" \
     examples/minimax_h3/model_training/train.py \
-    --synthetic_inputs \
+    --synthetic_inputs "${REPLAY_ARGS[@]}" \
     "${COMPILE_ARGS[@]}" "${ACTIVATION_ARGS[@]}" \
     --dataset_repeat "$DATASET_REPEAT" \
     --dataset_num_workers 0 \

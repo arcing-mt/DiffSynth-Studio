@@ -1,3 +1,4 @@
+import csv
 import os, torch
 from accelerate import Accelerator
 
@@ -47,7 +48,6 @@ class WandbLogger:
 
 class CSVLogger:
     def __init__(self, log_dir):
-        import csv
         os.makedirs(log_dir, exist_ok=True)
         self.path = os.path.join(log_dir, "loss.csv")
         file_exists = os.path.isfile(self.path) and os.path.getsize(self.path) > 0
@@ -66,6 +66,32 @@ class CSVLogger:
     def close(self):
         if not self.file.closed:
             self.file.close()
+
+
+class OptimizerLossCSV:
+    """Mean weighted losses over all ranks and microsteps in an optimizer update."""
+    def __init__(self, output_path):
+        self.path = os.path.join(output_path, "optimizer_loss.csv")
+        self.window = None
+
+    def accumulate(self, components, loss):
+        # The training loader emits one sample per rank per microstep.
+        video, audio = components
+        values = torch.stack((video, audio, loss.detach(), torch.ones_like(loss))).float()
+        self.window = values if self.window is None else self.window + values
+
+    def finish_window(self, accelerator, step, skipped):
+        totals, self.window = self.window, None
+        if skipped:
+            return
+        totals = accelerator.reduce(totals, reduction="sum")
+        if accelerator.is_main_process:
+            video, audio, loss, count = totals.tolist()
+            with open(self.path, "a", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream, lineterminator="\n")
+                if stream.tell() == 0:
+                    writer.writerow(("optimizer_step", "sample_count", "video_loss", "audio_loss", "total_loss"))
+                writer.writerow((step, int(count), video / count, audio / count, loss / count))
 
 
 class ModelLogger:

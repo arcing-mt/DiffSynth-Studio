@@ -69,13 +69,45 @@ def _apply_rope(x: torch.Tensor, freqs: torch.Tensor, rope_cos=None, rope_sin=No
     return torch.cat((x_rot, x_pass), dim=-1)
 
 
+def _adaln_index_runs(indices):
+    # Packed H3 tokens form long runs. Share this metadata across layers and checkpoint replay.
+    rows, counts = torch.unique_consecutive(indices.cpu(), return_counts=True)
+    return indices, tuple(zip(rows.tolist(), counts.tolist()))
+
+
+class _AdaLNIndexSelect(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, values, indices, runs):
+        ctx.input_shape = values.shape
+        ctx.runs = runs
+        return values.index_select(0, indices)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        # Many tokens share one modulation row. Round once after all runs for that row.
+        grad_values = grad_output.new_zeros(ctx.input_shape, dtype=torch.float32)
+        start = 0
+        for row, count in ctx.runs:
+            grad_values[row].add_(grad_output.narrow(0, start, count).sum(0, dtype=torch.float32))
+            start += count
+        return grad_values.to(grad_output.dtype), None, None
+
+
+def _adaln_index_select(values, indices):
+    if isinstance(indices, tuple):
+        indices, runs = indices
+        if values.dtype == torch.bfloat16 and values.requires_grad:
+            return _AdaLNIndexSelect.apply(values, indices, runs)
+    return values.index_select(0, indices)
+
+
 def _modulate_scale_shift(x, shift, scale, indices):
     # Cast back to x: index_select on the AdaLN params can promote the expression.
-    return (x * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(x.dtype)
+    return (x * (1.0 + _adaln_index_select(scale, indices)) + _adaln_index_select(shift, indices)).to(x.dtype)
 
 
 def _modulate_gate(x, gate, other, indices):
-    return (x + gate.index_select(0, indices) * other).to(x.dtype)
+    return (x + _adaln_index_select(gate, indices) * other).to(x.dtype)
 
 
 def _seqlen_bounds(cu_seqlens):
@@ -406,6 +438,10 @@ class MiniMaxH3DiT(nn.Module):
 
         combined_indices = (inverse_indices * MINIMAX_H3_ADALN_MODALITY_NUM + token_tags.clamp(min=0)).to(device)
         inverse_indices = inverse_indices.to(device)
+
+        if getattr(self, "fp32_adaln_index_backward", False) and torch.is_grad_enabled():
+            combined_indices = _adaln_index_runs(combined_indices)
+            inverse_indices = _adaln_index_runs(inverse_indices)
 
         hidden = decoder_input
         # Prepare once, outside the blocks and their checkpoint recomputations.

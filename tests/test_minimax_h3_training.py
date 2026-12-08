@@ -46,6 +46,59 @@ class H3TrainingTests(unittest.TestCase):
         self.assertTrue((packed["token_tags"][packed["audio_pos"]] == 2).all())
         torch.testing.assert_close(packed["cu_seqlens"], torch.tensor([0, data.seq_len], dtype=torch.int32))
 
+    def test_adaln_gather_forward_and_fp32_backward(self):
+        # The video row is used twice with 52,800 tokens total. Row 3 is unused.
+        indices = torch.repeat_interleave(torch.tensor([1, 0, 2, 0]), torch.tensor([256, 26000, 800, 26800]))
+        values = torch.randn(4, 8, dtype=torch.bfloat16, requires_grad=True)
+        inputs = h3._adaln_index_runs(indices)
+        actual = h3._adaln_index_select(values, inputs)
+        native = h3._adaln_index_select(values, indices)
+        self.assertEqual(actual.dtype, torch.bfloat16)
+        self.assertTrue(torch.equal(actual, native))
+        upstream = torch.randint(-8, 9, actual.shape).bfloat16()
+        upstream[:, 0] = 1
+        expected = torch.zeros(values.shape, dtype=torch.float64).index_add_(0, indices, upstream.double())
+        grad, = torch.autograd.grad(actual, values, upstream)
+        self.assertTrue(torch.equal(grad, expected.bfloat16()))
+        self.assertEqual(grad[0, 0].item(), 52736.)
+
+    def test_flow_replay_is_keyed_by_occurrence_and_independent_of_global_rng(self):
+        def dataset(seed):
+            return MiniMaxH3SyntheticDataset(32, 32, 5, 8, world_size=2, accumulation=2, flow_match_replay_seed=seed)
+
+        data = dataset(42)
+        first = data[1][0]
+        next_window = data[5][0]
+        self.assertIs(first["input_latents"], next_window["input_latents"])
+        self.assertNotEqual(first["flow_match_draw_seed"], next_window["flow_match_draw_seed"])
+        self.assertNotIn("flow_match_draw_seed", data.samples[2][0])
+
+        def observe(shared):
+            sched = Mock(timesteps=torch.arange(1000.))
+            sched.add_noise.side_effect = lambda sample, noise, t: noise
+            sched.training_target.side_effect = lambda sample, noise, t: noise - sample
+            sched.training_weight.return_value = 1.
+            model_fn = Mock(return_value=(torch.zeros(8), torch.zeros(8)))
+            pipe = SimpleNamespace(device="cpu", in_iteration_models=[], scheduler=sched,
+                                   scheduler_audio=sched, model_fn=model_fn)
+            # Equal shapes also check independence of the two noise streams.
+            inputs = dict(shared, input_latents=torch.ones(8), audio_input_latents=torch.ones(8))
+            state = torch.get_rng_state()
+            with patch.dict(os.environ, {"MINIMAX_H3_ZERO_TARGET_LOSS": "0"}):
+                total, (video, audio) = FlowMatchSFTMiniMaxH3AudioVideoLoss(pipe, return_loss_components=True, **inputs)
+            torch.testing.assert_close(total, video + audio, rtol=0, atol=0)
+            self.assertTrue(torch.equal(state, torch.get_rng_state()))
+            values = model_fn.call_args.kwargs
+            return tuple(values[key] for key in ("timestep_video", "video_latents", "audio_latents"))
+
+        draws = observe(first)
+        self.assertFalse(torch.equal(draws[1], draws[2]))
+        torch.randn(111)
+        for original, repeated in zip(draws, observe(dataset(42)[1][0])):
+            torch.testing.assert_close(original, repeated, rtol=0, atol=0)
+        for other in (next_window, data[0][0], dataset(43)[1][0]):
+            self.assertFalse(torch.equal(draws[1], observe(other)[1]))
+
     def test_loss_default_zero_and_disabled_flow_matching(self):
         video = torch.tensor([2., 4.], requires_grad=True)
         audio = torch.tensor([3., 5.], requires_grad=True)

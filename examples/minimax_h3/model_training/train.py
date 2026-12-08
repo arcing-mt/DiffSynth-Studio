@@ -5,10 +5,11 @@ from diffsynth.core.musa_patch import apply_minimax_h3_musa_patch
 from diffsynth.diffusion.fsdp2 import add_fsdp2_training_options, fsdp2_accelerator_kwargs, configure_fsdp2_training
 from diffsynth.diffusion.minimax_h3_training import (
     MiniMaxH3SyntheticDataset, configure_h3_compile, configure_h3_fp32_modules,
-    shard_h3_fp32_modules,
+    h3_env_enabled, shard_h3_fp32_modules,
 )
 from diffsynth.core.data.operators import LoadAudioWithTorchaudio, ToAbsolutePath
 from diffsynth.utils.data.minimax_h3 import MiniMaxH3ReferenceLoader
+from diffsynth.models.minimax_h3_dit import MiniMaxH3DiT
 from diffsynth.pipelines.minimax_h3_audio_video import MiniMaxH3Pipeline, ModelConfig
 from diffsynth.diffusion import *
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -47,6 +48,7 @@ class MiniMaxH3TrainingModule(DiffusionTrainingModule):
         activation_offload_layers=0,
         activation_gpu_layers=0,
         activation_offload_gib=8.0,
+        fp32_adaln_index_backward=False,
     ):
         super().__init__()
         if training_cfg_scale < 1.0:
@@ -79,11 +81,14 @@ class MiniMaxH3TrainingModule(DiffusionTrainingModule):
             preset_lora_path, preset_lora_model,
             task=task,
         )
+        if fp32_adaln_index_backward:
+            if type(self.pipe.dit) is not MiniMaxH3DiT or getattr(self.pipe.dit, "vdn_enabled", False):
+                raise ValueError("--fp32_adaln_index_backward requires the ordinary H3 DiT.")
+            self.pipe.dit.fp32_adaln_index_backward = True
         self.cache_fa = bool(activation_offload_layers or activation_gpu_layers)
         if self.cache_fa:
             from diffsynth.core.attention.attention import ATTENTION_IMPLEMENTATION
             from diffsynth.core.gradient.minimax_h3_offload import H3ActivationOffload
-            from diffsynth.models.minimax_h3_dit import MiniMaxH3DiT
 
             if task not in ("sft", "sft:train") or not use_gradient_checkpointing or use_gradient_checkpointing_offload:
                 raise ValueError("H3 activation caching requires SFT with --use_gradient_checkpointing and checkpoint input offload disabled.")
@@ -182,7 +187,7 @@ class MiniMaxH3TrainingModule(DiffusionTrainingModule):
         inputs_shared = self.parse_extra_inputs(data, self.extra_inputs, inputs_shared)
         return inputs_shared, inputs_posi, inputs_nega
 
-    def forward(self, data, inputs=None):
+    def forward(self, data, inputs=None, return_loss_components=False):
         with profile_scope("diffsynth/prepare_inputs"):
             if inputs is None: inputs = self.get_pipeline_inputs(data)
         with profile_scope("diffsynth/transfer_to_device"):
@@ -195,6 +200,9 @@ class MiniMaxH3TrainingModule(DiffusionTrainingModule):
                 # data-processing run. Apply this run's explicit training policy.
                 shared, posi, nega = inputs
                 inputs = (dict(shared, use_gradient_checkpointing=True, use_gradient_checkpointing_offload=False), posi, nega)
+            if return_loss_components:
+                shared, posi, nega = inputs
+                inputs = (dict(shared, return_loss_components=True), posi, nega)
             loss = self.task_to_loss[self.task](self.pipe, *inputs)
         return loss
 
@@ -207,6 +215,10 @@ def minimax_h3_parser():
     # Synthetic inputs do not need a dataset directory; validate real data below.
     parser._option_string_actions["--dataset_base_path"].required = False
     parser.add_argument("--synthetic_inputs", action="store_true", help="Use fixed random video/audio latents and 256 text embeddings, at 24fps, without VAE/processor/reference data. dataset_repeat is the total sample count; requires dataset_num_workers=0.")
+    parser.add_argument("--fp32_adaln_index_backward", action="store_true",
+                        default=h3_env_enabled("MINIMAX_H3_FP32_INDEX_BACKWARD"),
+                        help="Accumulate repeated BF16 AdaLN index gradients in FP32. Also set by MINIMAX_H3_FP32_INDEX_BACKWARD.")
+    parser.add_argument("--flow_match_replay_seed", type=int, help="Replay H3 synthetic flow-matching draws by dataset index. With --enable_csv_log, also write global weighted losses per optimizer step to optimizer_loss.csv.")
     parser.add_argument("--activation_offload_layers", type=int, default=0, help="Offload native MUSA Flash SDPA results of the first N DiT blocks to pinned CPU memory. Requires eager checkpointing and DIFFSYNTH_ATTENTION_IMPLEMENTATION=torch.")
     parser.add_argument("--activation_gpu_layers", type=int, default=0, help="Keep Flash SDPA results of the last N DiT blocks on GPU. The middle blocks recompute.")
     parser.add_argument("--activation_offload_gib", type=float, default=8.0, help="Maximum live offloaded tensor payload in GiB per rank; segments over budget recompute. Allocator reservations can be larger.")
@@ -276,6 +288,8 @@ def make_dataset(args):
 if __name__ == "__main__":
     parser = minimax_h3_parser()
     args = parser.parse_args()
+    if args.flow_match_replay_seed is not None and not args.synthetic_inputs:
+        parser.error("--flow_match_replay_seed requires --synthetic_inputs.")
     if args.synthetic_inputs:
         if args.task != "sft:train" or args.dataset_num_workers != 0 or args.training_cfg_scale != 1.0:
             parser.error("--synthetic_inputs requires --task sft:train, --dataset_num_workers 0 and --training_cfg_scale 1.")
@@ -287,11 +301,13 @@ if __name__ == "__main__":
             f"(e.g. 39, 56, 124) so it lands on the video VAE's temporal grouping, got {args.num_frames}."
         )
     accelerator = minimax_h3_accelerator(args)
+    if args.flow_match_replay_seed is not None:
+        accelerate.utils.set_seed(args.flow_match_replay_seed % (2**32))
     if args.synthetic_inputs:
         dataset = MiniMaxH3SyntheticDataset(
             args.height, args.width, args.num_frames, args.dataset_repeat,
             world_size=accelerator.num_processes, accumulation=args.gradient_accumulation_steps,
-            device=accelerator.device,
+            device=accelerator.device, flow_match_replay_seed=args.flow_match_replay_seed,
             dtype=accelerator.diffsynth_fsdp2_options.computation_dtype if getattr(accelerator, "is_fsdp2", False) else torch.bfloat16,
             use_gradient_checkpointing=args.use_gradient_checkpointing,
             use_gradient_checkpointing_offload=args.use_gradient_checkpointing_offload,
@@ -307,6 +323,7 @@ if __name__ == "__main__":
         activation_offload_layers=args.activation_offload_layers,
         activation_gpu_layers=args.activation_gpu_layers,
         activation_offload_gib=args.activation_offload_gib,
+        fp32_adaln_index_backward=args.fp32_adaln_index_backward,
         compile_blocks=args.compile_blocks,
         compile_safe_norm=args.compile_safe_norm,
         compile_safe_attention=args.compile_safe_attention,

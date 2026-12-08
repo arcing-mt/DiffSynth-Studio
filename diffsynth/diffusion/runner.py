@@ -3,7 +3,7 @@ from contextlib import nullcontext
 from tqdm import tqdm
 from accelerate import Accelerator
 from .training_module import DiffusionTrainingModule
-from .logger import ModelLogger
+from .logger import ModelLogger, OptimizerLossCSV
 from diffsynth.core import OffloadTrainingManager
 from diffsynth.core.profiler import TrainingProfiler, profile_scope
 from diffsynth.core.memory_monitor import PeakMemoryMonitor
@@ -109,6 +109,10 @@ def launch_training_task(
             # Pipeline input precision must remain independent of that storage.
             pipe.torch_dtype = computation_dtype
 
+    optimizer_loss_csv = None
+    if getattr(args, "flow_match_replay_seed", None) is not None and args.enable_csv_log:
+        optimizer_loss_csv = OptimizerLossCSV(model_logger.output_path)
+
     initialize_deepspeed_gradient_checkpointing(accelerator)
     with (
         TrainingProfiler(model_logger.output_path, accelerator.device, accelerator.process_index) as profiler,
@@ -128,7 +132,10 @@ def launch_training_task(
                     fsdp2_options.microstep(accelerator, model) if fsdp2_options is not None else nullcontext(),
                 ):
                     with profile_scope("diffsynth/forward"):
-                        if dataset.load_from_cache:
+                        if optimizer_loss_csv is not None:
+                            loss, components = model({}, inputs=data, return_loss_components=True)
+                            optimizer_loss_csv.accumulate(components, loss)
+                        elif dataset.load_from_cache:
                             loss = model({}, inputs=data)
                         else:
                             loss = model(data)
@@ -152,8 +159,10 @@ def launch_training_task(
                         optimizer.zero_grad()
                     with profile_scope("diffsynth/log_and_checkpoint"):
                         model_logger.on_step_end(accelerator, model, save_steps, loss=loss)
+                        if optimizer_loss_csv is not None and accelerator.sync_gradients:
+                            optimizer_loss_csv.finish_window(accelerator, optimizer_steps + 1, optimizer.step_was_skipped)
                     step_sync_gradients = accelerator.sync_gradients
-                if step_sync_gradients:
+                if step_sync_gradients and not getattr(optimizer, "step_was_skipped", False):
                     optimizer_steps += 1
                 memory_monitor.after_step(microstep, optimizer_steps, step_sync_gradients)
                 # Count batches, including gradient-accumulation microsteps.

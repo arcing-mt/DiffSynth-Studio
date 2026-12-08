@@ -63,7 +63,18 @@ def FlowMatchSFTAudioVideoLoss(pipe: BasePipeline, **inputs):
     return loss
 
 
-def FlowMatchSFTMiniMaxH3AudioVideoLoss(pipe: BasePipeline, training_cfg_scale: float = 1.0, audio_loss_weight: float = 1.0, inputs_nega: dict | None = None, **inputs):
+def _h3_replay_noise(latents, draw_seed, field):
+    if draw_seed is None:
+        return torch.randn_like(latents)
+    generator = torch.Generator(device=latents.device).manual_seed((draw_seed + field) % (2**64))
+    return torch.empty_like(latents).normal_(generator=generator)
+
+
+def FlowMatchSFTMiniMaxH3AudioVideoLoss(
+    pipe: BasePipeline, training_cfg_scale: float = 1.0, audio_loss_weight: float = 1.0,
+    inputs_nega: dict | None = None, flow_match_draw_seed: int | None = None,
+    return_loss_components: bool = False, **inputs,
+):
     from .minimax_h3_training import h3_env_enabled
 
     zero_target = h3_env_enabled("MINIMAX_H3_ZERO_TARGET_LOSS", default=True)
@@ -76,17 +87,21 @@ def FlowMatchSFTMiniMaxH3AudioVideoLoss(pipe: BasePipeline, training_cfg_scale: 
         max_timestep_boundary = int(inputs.get("max_timestep_boundary", 1) * len(pipe.scheduler.timesteps))
         min_timestep_boundary = int(inputs.get("min_timestep_boundary", 0) * len(pipe.scheduler.timesteps))
 
-        timestep_id = torch.randint(min_timestep_boundary, max_timestep_boundary, (1,))
+        if flow_match_draw_seed is None:
+            timestep_id = torch.randint(min_timestep_boundary, max_timestep_boundary, (1,))
+        else:
+            generator = torch.Generator(device="cpu").manual_seed(flow_match_draw_seed)
+            timestep_id = torch.randint(min_timestep_boundary, max_timestep_boundary, (1,), device="cpu", generator=generator)
         timestep_video = pipe.scheduler.timesteps[timestep_id].to(dtype=torch.float32, device=pipe.device)
         timestep_audio = pipe.scheduler_audio.timesteps[timestep_id].to(dtype=torch.float32, device=pipe.device)
 
-        noise = torch.randn_like(inputs["input_latents"])
+        noise = _h3_replay_noise(inputs["input_latents"], flow_match_draw_seed, 1)
         inputs["video_latents"] = pipe.scheduler.add_noise(inputs["input_latents"], noise, timestep_video)
         if not zero_target:
             training_target = pipe.scheduler.training_target(inputs["input_latents"], noise, timestep_video)
 
         if "audio_input_latents" in inputs:
-            audio_noise = torch.randn_like(inputs["audio_input_latents"])
+            audio_noise = _h3_replay_noise(inputs["audio_input_latents"], flow_match_draw_seed, 2)
             inputs["audio_latents"] = pipe.scheduler_audio.add_noise(inputs["audio_input_latents"], audio_noise, timestep_audio)
             if not zero_target:
                 training_target_audio = pipe.scheduler_audio.training_target(inputs["audio_input_latents"], audio_noise, timestep_audio)
@@ -122,14 +137,20 @@ def FlowMatchSFTMiniMaxH3AudioVideoLoss(pipe: BasePipeline, training_cfg_scale: 
 
     if zero_target:
         # Match the zip: unweighted FP32 mean square of both output streams.
-        return noise_pred.float().square().mean() + noise_pred_audio.float().square().mean()
-
-    loss = torch.nn.functional.mse_loss(noise_pred.float(), training_target.float())
-    loss = loss * pipe.scheduler.training_weight(timestep_video)
-    if "audio_input_latents" in inputs:
-        loss_audio = torch.nn.functional.mse_loss(noise_pred_audio.float(), training_target_audio.float())
-        loss_audio = loss_audio * pipe.scheduler_audio.training_weight(timestep_audio) * audio_loss_weight
-        loss = loss + loss_audio
+        video_loss = noise_pred.float().square().mean()
+        audio_loss = noise_pred_audio.float().square().mean()
+    else:
+        video_loss = torch.nn.functional.mse_loss(noise_pred.float(), training_target.float())
+        video_loss = video_loss * pipe.scheduler.training_weight(timestep_video)
+        if "audio_input_latents" not in inputs:
+            if return_loss_components:
+                return video_loss, (video_loss.detach(), torch.zeros_like(video_loss))
+            return video_loss
+        audio_loss = torch.nn.functional.mse_loss(noise_pred_audio.float(), training_target_audio.float())
+        audio_loss = audio_loss * pipe.scheduler_audio.training_weight(timestep_audio) * audio_loss_weight
+    loss = video_loss + audio_loss
+    if return_loss_components:
+        return loss, (video_loss.detach(), audio_loss.detach())
     return loss
 
 
