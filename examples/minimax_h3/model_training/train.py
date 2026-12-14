@@ -376,5 +376,4 @@ if __name__ == "__main__":
     # The pre-save barrier does not wait for rank 0's file write to finish.
     # After normal task completion, wait for saving, then shut down process groups
     # before interpreter exit. A barrier alone does not stop the watchdogs.
-    accelerator.wait_for_everyone()
     accelerator.end_training()

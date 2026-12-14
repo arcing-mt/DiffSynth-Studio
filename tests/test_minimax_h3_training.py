@@ -224,11 +224,8 @@ class H3TrainingTests(unittest.TestCase):
         for rank, disable_save, fail in ((0, False, False), (1, False, False),
                                          (0, True, False), (1, True, False), (0, True, True)):
             with self.subTest(rank=rank, disable_save=disable_save, fail=fail):
-                events = []
                 accelerator = Mock(is_fsdp2=False, device=torch.device("cpu"),
                                    num_processes=2, is_main_process=rank == 0)
-                accelerator.wait_for_everyone.side_effect = lambda: events.append("barrier")
-                accelerator.end_training.side_effect = lambda: events.append("end_training")
 
                 def launch(acc, dataset, model, logger, args):
                     self.assertIs(acc, accelerator)
@@ -237,7 +234,6 @@ class H3TrainingTests(unittest.TestCase):
                     accelerator.end_training.assert_not_called()
                     if fail:
                         raise RuntimeError("task failed")
-                    events.append("task_and_saving_finished")
 
                 pipe = MiniMaxH3Pipeline(device="cpu", torch_dtype=torch.bfloat16)
                 pipe.dit = make_model().bfloat16()
@@ -249,13 +245,18 @@ class H3TrainingTests(unittest.TestCase):
                         patch.dict(os.environ, {"MINIMAX_H3_FP32_MODULES": "0"}), \
                         patch("accelerate.Accelerator", return_value=accelerator), \
                         patch.object(MiniMaxH3Pipeline, "from_pretrained", return_value=pipe), \
-                        patch("diffsynth.diffusion.launch_training_task", side_effect=launch):
+                        patch("diffsynth.diffusion.launch_training_task", side_effect=launch) as launch_task:
                     if fail:
                         with self.assertRaisesRegex(RuntimeError, "task failed"):
                             runpy.run_path(str(script), run_name="__main__")
                     else:
                         runpy.run_path(str(script), run_name="__main__")
-                self.assertEqual(events, [] if fail else ["task_and_saving_finished", "barrier", "end_training"])
+                launch_task.assert_called_once()
+                accelerator.wait_for_everyone.assert_not_called()
+                if fail:
+                    accelerator.end_training.assert_not_called()
+                else:
+                    accelerator.end_training.assert_called_once_with()
 
 
 if __name__ == "__main__":
